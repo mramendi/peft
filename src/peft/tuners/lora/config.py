@@ -270,6 +270,12 @@ class CordaConfig:
             by half, but may lead to numerical instability. Defaults to `False`.
         prune_temporary_fields (`bool`):
             If true, temporary fields generated in CorDA preprocessing will be pruned. Defaults to `True`.
+        exclude_stateful_modules (`Optional[Union[List[str], str]]`):
+            Module name patterns to exclude from CorDA initialization and use standard LoRA instead. These should be
+            stateful/recurrent layers where CorDA's mathematical assumptions (deterministic input→output mappings) are
+            violated. Supports regex patterns. By default, excludes common SSM/RNN output projections that take input
+            from recurrent hidden states. Set to `[]` or `None` to disable exclusions. Defaults to common patterns:
+            `[".*mamba\\.out_proj$", ".*ssm\\.out_proj$", ".*rnn.*\\.out_proj$", ".*lstm.*\\.out_proj$"]`.
     """
 
     cache_file: Optional[str] = field(
@@ -316,6 +322,22 @@ class CordaConfig:
     )
     prune_temporary_fields: bool = field(
         default=True, metadata={"help": "If true, temporary fields generated in CorDA preprocessing will be pruned."}
+    )
+    exclude_stateful_modules: Optional[Union[list[str], str]] = field(
+        default_factory=lambda: [
+            r".*mamba\.out_proj$",  # Mamba SSM output projection
+            r".*ssm\.out_proj$",  # Generic SSM output projection
+            r".*rnn.*\.out_proj$",  # RNN output projections
+            r".*lstm.*\.out_proj$",  # LSTM output projections
+        ],
+        metadata={
+            "help": (
+                "Module name patterns to exclude from CorDA initialization and use standard LoRA instead. "
+                "These should be stateful/recurrent layers where CorDA's mathematical assumptions "
+                "(deterministic input→output mappings) are violated. Supports regex patterns. "
+                "Set to [] or None to disable exclusions."
+            )
+        },
     )
 
 

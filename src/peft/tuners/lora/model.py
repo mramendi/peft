@@ -847,14 +847,25 @@ class LoraModel(BaseTuner):
             ## W = W^{res} + A_0 \times B_0,
             ## W + \Delta W = W^{res} + A \times B,
             ## \Delta W = A \times B - A_0 \times B_0 = [A | A_0] \times [B | -B_0]^T = A'B'.
-            if "lora_A" in name:
-                tensors_lora[name] = torch.cat(
-                    [output_state_dict[name], mutated_init_state_dict[".".join(name.split(".")[1:])]], dim=0
-                )
-            elif "lora_B" in name:
-                tensors_lora[name] = torch.cat(
-                    [output_state_dict[name], -mutated_init_state_dict[".".join(name.split(".")[1:])]], dim=1
-                )
+
+            # Get the key for the initial adapter
+            initial_key = ".".join(name.split(".")[1:])
+
+            # Check if this layer was in the initial adapter (CorDA-initialized)
+            # If not, it's a standard LoRA layer (e.g., excluded stateful module) - pass through unchanged
+            if initial_key in mutated_init_state_dict:
+                # CorDA layer - perform conversion
+                if "lora_A" in name:
+                    tensors_lora[name] = torch.cat(
+                        [output_state_dict[name], mutated_init_state_dict[initial_key]], dim=0
+                    )
+                elif "lora_B" in name:
+                    tensors_lora[name] = torch.cat(
+                        [output_state_dict[name], -mutated_init_state_dict[initial_key]], dim=1
+                    )
+            else:
+                # Standard LoRA layer - pass through unchanged
+                tensors_lora[name] = output_state_dict[name]
 
         return tensors_lora
 

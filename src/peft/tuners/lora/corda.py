@@ -16,6 +16,7 @@
 # Reference paper: https://huggingface.co/papers/2406.05223
 
 import os
+import re
 from collections.abc import Callable, Iterable
 from typing import Any, Optional
 
@@ -40,11 +41,29 @@ class CordaEigens:
 def target_modules(model: nn.Module, config: LoraConfig) -> Iterable[nn.Module]:
     """
     Iterate over CorDA target name and modules of a model. A module is a target if its name is in
-    `config.target_modules` and is `nn.Linear` or `Conv1D`.
+    `config.target_modules` and is `nn.Linear` or `Conv1D`, excluding stateful modules.
+
+    Stateful modules (e.g., SSM/RNN output projections) are excluded from CorDA because their
+    inputs depend on sequence history, violating CorDA's assumption of deterministic input→output
+    mappings. These excluded layers will use standard LoRA initialization instead.
     """
+    # Get exclusion patterns from config
+    exclude_patterns = []
+    if hasattr(config, 'corda_config') and config.corda_config is not None:
+        exclude_stateful = config.corda_config.exclude_stateful_modules
+        if exclude_stateful is not None:
+            if isinstance(exclude_stateful, str):
+                exclude_patterns = [exclude_stateful]
+            else:
+                exclude_patterns = list(exclude_stateful)
+
     for name, module in model.named_modules():
         if LoraModel._check_target_module_exists(config, name) and isinstance(module, (nn.Linear, Conv1D)):
-            yield name, module
+            # Check if this module matches any exclusion pattern
+            is_excluded = any(re.search(pattern, name) for pattern in exclude_patterns)
+
+            if not is_excluded:
+                yield name, module
 
 
 def get_model_device(model: nn.Module) -> str:
@@ -96,6 +115,33 @@ def preprocess_corda(
     corda_method = lora_config.corda_config.corda_method
     verbose = lora_config.corda_config.verbose
     prune_temporary_fields = lora_config.corda_config.prune_temporary_fields
+    exclude_stateful_modules = lora_config.corda_config.exclude_stateful_modules
+
+    # Log excluded stateful modules
+    if exclude_stateful_modules:
+        exclude_patterns = exclude_stateful_modules if isinstance(exclude_stateful_modules, list) else [exclude_stateful_modules]
+        if exclude_patterns:
+            # Count excluded modules
+            all_target_names = set()
+            corda_target_names = set()
+            for name, module in model.named_modules():
+                if LoraModel._check_target_module_exists(lora_config, name) and isinstance(module, (nn.Linear, Conv1D)):
+                    all_target_names.add(name)
+            for name, _ in target_modules(model, lora_config):
+                corda_target_names.add(name)
+            excluded_names = all_target_names - corda_target_names
+
+            if excluded_names:
+                # Always show summary message (even without verbose)
+                first_excluded = sorted(excluded_names)[0]
+                print(f"CorDA: Excluded {len(excluded_names)} stateful modules from CorDA (e.g., {first_excluded}). Using standard LoRA for these layers.")
+
+                # Show full details only in verbose mode
+                if verbose:
+                    print(f"  Exclusion patterns: {exclude_patterns}")
+                    print(f"  Full list of excluded modules:")
+                    for name in sorted(excluded_names):
+                        print(f"    ✗ {name}")
 
     # If cache exists, skip building
     if cache_file is not None and os.path.exists(cache_file) and os.path.getsize(cache_file) > 0:

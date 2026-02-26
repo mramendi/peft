@@ -206,8 +206,15 @@ class LoraLayer(BaseTunerLayer):
             with gather_params_ctx(self.get_base_layer().weight):
                 self.pissa_init(adapter_name, init_lora_weights)
         elif isinstance(init_lora_weights, str) and init_lora_weights.startswith("corda"):
-            with gather_params_ctx(self.get_base_layer().weight):
-                self.corda_init(adapter_name, init_lora_weights)
+            # Check if this layer has eigens (CorDA preprocessing was done for it)
+            # If not, it's an excluded stateful layer - use standard LoRA init
+            base_layer = self.get_base_layer()
+            if hasattr(base_layer, "eigens"):
+                with gather_params_ctx(base_layer.weight):
+                    self.corda_init(adapter_name, init_lora_weights)
+            else:
+                # Fallback to standard LoRA initialization for excluded stateful layers
+                self.reset_lora_parameters(adapter_name, init_lora_weights=True)
         elif isinstance(init_lora_weights, str) and init_lora_weights.lower() == "olora":
             with gather_params_ctx(self.get_base_layer().weight):
                 self.olora_init(adapter_name)
@@ -2104,8 +2111,15 @@ class ParamWrapper(nn.Module, LoraLayer):
             with gather_params_ctx(self.get_base_layer().weight):
                 self.pissa_init(adapter_name, init_lora_weights)
         elif isinstance(init_lora_weights, str) and init_lora_weights.startswith("corda"):
-            with gather_params_ctx(self.get_base_layer().weight):
-                self.corda_init(adapter_name, init_lora_weights)
+            # Check if this layer has eigens (CorDA preprocessing was done for it)
+            # If not, it's an excluded stateful layer - use standard LoRA init
+            base_layer = self.get_base_layer()
+            if hasattr(base_layer, "eigens"):
+                with gather_params_ctx(base_layer.weight):
+                    self.corda_init(adapter_name, init_lora_weights)
+            else:
+                # Fallback to standard LoRA initialization for excluded stateful layers
+                self.reset_lora_parameters(adapter_name, init_lora_weights=True)
         elif isinstance(init_lora_weights, str) and init_lora_weights.lower() == "olora":
             with gather_params_ctx(self.get_base_layer().weight):
                 self.olora_init(adapter_name)

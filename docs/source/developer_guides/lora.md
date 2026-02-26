@@ -83,6 +83,10 @@ preprocess_corda(model, lora_config, run_model=run_model)
 peft_model = get_peft_model(model, lora_config)
 ```
 
+> **Note on fused kernels**: CorDA's covariance collection uses forward hooks that may not fire for layers computed inside fused CUDA/Triton kernels (e.g., `mamba.out_proj` in models using `mamba_split_conv1d_scan_combined`). If you encounter NaN values or suspect hook incompatibility, temporarily uninstall fused kernel packages (like `mamba-ssm`) during covariance collection, then reinstall them for training. The eigens computation and training steps work correctly with fused kernels. See the [CorDA example documentation](https://github.com/huggingface/peft/tree/main/examples/corda_finetuning#compatibility-with-fused-cuda-kernels) for details.
+
+> **Important - Stateful layers**: CorDA assumes layers have deterministic input→output mappings. **Exclude layers that process recurrent/stateful outputs** from `target_modules`, as their inputs depend on sequence history and violate CorDA's mathematical assumptions. For example, in Mamba models: include `mamba.in_proj` ✅ but exclude `mamba.out_proj` ❌ (which takes input from SSM hidden states). Similarly, exclude RNN/LSTM output projections. Use standard LoRA initialization for these layers instead. See [compatibility notes](https://github.com/huggingface/peft/tree/main/examples/corda_finetuning#important-corda-is-incompatible-with-statefulrecurrent-layers) for details.
+
 For detailed instruction on using CorDA, please follow [these instructions](https://github.com/huggingface/peft/tree/main/examples/corda_finetuning).
 
 ### OLoRA

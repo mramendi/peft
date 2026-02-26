@@ -182,9 +182,99 @@ Arguments:
 - `--first_eigen` uses the largest $r$ singular values and vectors to initialize the learnable adapter for the instruction-previewed adaptation mode. 
 - `--calib_dataset` specifies the dataset to sample data to obtain covariance matrices. Instruction-previewed mode uses the downstream task dataset you are learning, such as  `"MetaMATH"`, `"codefeedback"`, `"WizLMinstruct"`, `"alpaca"`, or other choices.
 
-#### Note about memory consumption 
+#### Note about memory consumption
 
-The process of collecting covariance matrices is performed in `torch.float32` by default. If you would like to reduce the memory consumption of preprocessing, you can specify `use_float16_for_covariance=True` in `CordaConfig` to collect covariance matrices in `torch.float16`. But this may cause numerical instability only in a few cases, such that the initialized model does not ensure the exact same inference result as the original model. So it is suggested to check, e.g., comparing the inference result of Wiki/PTB perplexity before and after preprocessing, if you choose to perform in `torch.float16`. 
+The process of collecting covariance matrices is performed in `torch.float32` by default. If you would like to reduce the memory consumption of preprocessing, you can specify `use_float16_for_covariance=True` in `CordaConfig` to collect covariance matrices in `torch.float16`. But this may cause numerical instability only in a few cases, such that the initialized model does not ensure the exact same inference result as the original model. So it is suggested to check, e.g., comparing the inference result of Wiki/PTB perplexity before and after preprocessing, if you choose to perform in `torch.float16`.
+
+#### Compatibility with fused CUDA kernels
+
+**Important limitation**: CorDA's covariance collection relies on PyTorch forward hooks to capture layer inputs. These hooks are triggered when a module's `.forward()` method is called. However, some optimized implementations use fused CUDA/Triton kernels that bypass the normal PyTorch module call hierarchy.
+
+**Affected layers**: Layers whose computations are performed entirely inside a fused kernel (passing weights as tensors to `F.linear()` or custom ops) will not trigger forward hooks. For example:
+- `mamba.out_proj` in models using `mamba_split_conv1d_scan_combined` kernel
+- Other layers computed inside custom fused operations
+
+**Symptoms**: When hooks fail to fire, the covariance matrix for that layer will not be collected properly, leading to NaN or incorrectly initialized LoRA adapters for those layers.
+
+**Workaround for models with fused kernels**:
+
+1. **Covariance collection (slow path)**: Temporarily uninstall packages providing fused kernels (e.g., `mamba-ssm`, `causal-conv1d`) before running covariance collection. This forces the model to use the standard PyTorch implementation where hooks work correctly.
+
+   ```bash
+   # Uninstall fused kernel packages
+   pip uninstall mamba-ssm causal-conv1d -y
+
+   # Run covariance collection with slow path
+   python preprocess.py --model_id="..." --r 128 --calib_dataset "nqopen" \
+       --save_path "corda_init"
+
+   # Reinstall fused kernel packages for training
+   pip install mamba-ssm causal-conv1d
+   ```
+
+2. **Eigens computation and training (fast path)**: The eigens calculation (`collect_eigens()`) does not require forward passes - it only performs SVD on weight matrices using the previously collected covariance. This step works correctly with fused kernels installed.
+
+   ```bash
+   # After reinstalling fused kernel packages, you can proceed with:
+   # - Creating the PEFT model (which runs eigens computation)
+   # - Training with fused kernels enabled
+   python corda_finetuning.py --model_name_or_path "corda_init" ...
+   ```
+
+**Alternative**: If your model supports disabling fused kernels via configuration (e.g., environment variables or model config), you can disable them only during covariance collection and re-enable for training.
+
+#### Important: CorDA is incompatible with stateful/recurrent layers
+
+**Critical limitation**: CorDA's mathematical foundation assumes that layers have **deterministic input→output mappings**. That is, given the same input, a layer should always produce the same output. This assumption is violated by stateful or recurrent layers.
+
+**Incompatible layer types:**
+
+1. **State Space Models (SSMs) - Output projections**: Layers that project the output of a recurrent state are incompatible because their inputs depend on hidden state that varies with sequence history:
+   - ❌ `mamba.out_proj` - Takes input from SSM hidden state (depends on all previous tokens in sequence)
+   - ✅ `mamba.in_proj` - Takes input from token embeddings (deterministic) - **safe to include**
+
+2. **RNN/LSTM output projections**: Any layer that processes recurrent hidden states:
+   - ❌ Layers taking RNN/LSTM hidden states as input
+   - ✅ Input embeddings and projections before the recurrent computation - **safe to include**
+
+3. **Any layer with sequence-dependent state**: Layers whose outputs depend on previously processed tokens in non-deterministic ways.
+
+**Why this matters:**
+
+When collecting covariance matrices, CorDA runs forward passes on calibration samples. For stateful layers:
+- The same token at the same position produces **different activations** in different sequences (due to different history)
+- The covariance matrix averages activations from **incomparable states**
+- The resulting SVD decomposition is **mathematically meaningless**
+
+**Example - Why mamba.out_proj fails:**
+```python
+# Sample 1: "The cat sat" -> SSM state S1 -> out_proj input X1
+# Sample 2: "A dog ran" -> SSM state S2 -> out_proj input X2
+# X1 and X2 are incomparable because they depend on different sequence histories
+# Covariance E[XX^T] is averaging incomparable states!
+```
+
+**Recommendation for Mamba/SSM models:**
+
+When using CorDA with Mamba or similar SSM-based architectures, **exclude output projection layers** from `target_modules`:
+
+```python
+# ✅ CORRECT - Exclude stateful layer outputs
+target_modules = [
+    "q_proj", "k_proj", "v_proj", "o_proj",  # Attention - deterministic ✅
+    "mamba.in_proj",                          # Before SSM - deterministic ✅
+    # "mamba.out_proj",                       # After SSM - NON-DETERMINISTIC ❌ EXCLUDE!
+]
+
+# ❌ INCORRECT - Including mamba.out_proj will produce meaningless initialization
+target_modules = [
+    "q_proj", "k_proj", "v_proj", "o_proj",
+    "mamba.in_proj",
+    "mamba.out_proj",  # DON'T DO THIS - mathematical assumptions violated!
+]
+```
+
+**Note**: If you want to train LoRA adapters on these layers, use standard LoRA initialization (e.g., `init_lora_weights="gaussian"`) instead of CorDA. Standard LoRA does not make determinism assumptions and works fine with stateful layers.
 
 ### Fine-tuning
 
